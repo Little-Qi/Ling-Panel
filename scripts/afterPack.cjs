@@ -1,78 +1,38 @@
-/**
- * afterPack：把 assets/app-icon.ico 写入 LingPanel.exe
- * 离线可用，不依赖 electron-builder 联网拉 winCodeSign。
- */
-const { execFileSync } = require('child_process');
-const fs = require('fs');
-const path = require('path');
-
-function findRcedit() {
-  const candidates = [
-    path.join(
-      process.env.LOCALAPPDATA || '',
-      'electron-builder',
-      'Cache',
-      'winCodeSign',
-      'winCodeSign-2.6.0',
-      'rcedit-x64.exe'
-    ),
-    path.join(
-      process.env.LOCALAPPDATA || '',
-      'electron-builder',
-      'Cache',
-      'winCodeSign-2.6.0',
-      'rcedit-x64.exe'
-    ),
-    path.join(__dirname, 'rcedit-x64.exe'),
-  ];
-  return candidates.find((p) => p && fs.existsSync(p));
-}
+// 一次更新 Windows 的图标和版本资源。打包产物缺少版本信息时使构建失败。
+const fs = require('node:fs');
+const path = require('node:path');
+const { NtExecutable, NtExecutableResource, Resource, Data } = require('resedit');
 
 exports.default = async function afterPack(context) {
-  const projectDir = context.packager.projectDir;
-  const appOutDir = context.appOutDir;
-  const exeName = `${context.packager.appInfo.productFilename}.exe`;
-  const exePath = path.join(appOutDir, exeName);
-  const icoPath = path.join(projectDir, 'assets', 'app-icon.ico');
+  if (context.electronPlatformName !== 'win32') return;
+  const { productFilename, productName, version } = context.packager.appInfo;
+  const filename = productFilename + '.exe';
+  const target = path.join(context.appOutDir, filename);
+  const image = NtExecutable.from(fs.readFileSync(target));
+  const resources = NtExecutableResource.from(image);
+  const icon = Data.IconFile.from(fs.readFileSync(path.join(context.packager.projectDir, 'assets', 'app-icon.ico')));
+  const group = resources.entries.find((entry) => entry.type === 14); // RT_GROUP_ICON
+  const [info] = Resource.VersionInfo.fromEntries(resources.entries);
+  if (!group || !info || !icon.icons.length) throw new Error('应用图标或版本资源缺失');
 
-  if (!fs.existsSync(exePath)) {
-    console.warn('[afterPack] exe not found:', exePath);
-    return;
+  Resource.IconGroupEntry.replaceIconsForResource(
+    resources.entries, group.id, group.lang, icon.icons.map((item) => item.data)
+  );
+  for (const language of info.getAllLanguagesForStringValues()) {
+    info.setFileVersion(version, language.lang);
+    info.setProductVersion(version, language.lang);
+    info.setStringValues(language, {
+      CompanyName: productName,
+      ProductName: productName,
+      FileDescription: productName,
+      InternalName: filename,
+      OriginalFilename: filename,
+      FileVersion: version,
+      ProductVersion: version,
+    });
   }
-  if (!fs.existsSync(icoPath)) {
-    console.warn('[afterPack] ico not found:', icoPath);
-    return;
-  }
-
-  const rcedit = findRcedit();
-  if (!rcedit) {
-    console.warn('[afterPack] rcedit not found, skip icon embed');
-    return;
-  }
-
-  console.log('[afterPack] set icon', icoPath, '->', exePath);
-  execFileSync(rcedit, ['--set-icon', icoPath, exePath], { stdio: 'inherit' });
-  // 同步产品名，资源管理器显示更完整
-  try {
-    execFileSync(
-      rcedit,
-      [
-        '--set-version-string',
-        'ProductName',
-        context.packager.appInfo.productName,
-        '--set-version-string',
-        'FileDescription',
-        context.packager.appInfo.productName,
-        '--set-file-version',
-        context.packager.appInfo.version,
-        '--set-product-version',
-        context.packager.appInfo.version,
-        exePath,
-      ],
-      { stdio: 'inherit' }
-    );
-  } catch (err) {
-    console.warn('[afterPack] version string skip:', err.message);
-  }
-  console.log('[afterPack] icon embed ok');
+  info.outputToResourceEntries(resources.entries);
+  resources.outputResource(image);
+  fs.writeFileSync(target, Buffer.from(image.generate()));
+  console.log('[afterPack]', filename, version);
 };

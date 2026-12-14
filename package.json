@@ -1,6 +1,6 @@
 {
   "name": "ling-panel",
-  "version": "0.3.8",
+  "version": "1.0.0",
   "description": "灵动面板 — Windows 优先的贴顶本地工作台：待办、Markdown 笔记、链接、番茄钟",
   "main": "main.js",
   "license": "MIT",
@@ -8,11 +8,13 @@
   "scripts": {
     "start": "electron .",
     "test": "node --test tests/*.test.js",
+    "test:window": "electron tests/window-lifecycle.electron.cjs",
     "build:win": "node --require ./scripts/build-env.js ./node_modules/electron-builder/out/cli/cli.js --win nsis && node ./scripts/check-installer.js"
   },
   "devDependencies": {
     "electron": "^33.2.0",
-    "electron-builder": "^25.1.8"
+    "electron-builder": "^25.1.8",
+    "resedit": "1.7.2"
   },
   "build": {
     "appId": "com.lingpanel.app",

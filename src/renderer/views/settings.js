@@ -16,6 +16,8 @@
     ['float-center', '屏幕中央'],
   ];
 
+  let selectedGroup = 0;
+
   async function renderSettings(root) {
     const settings = await window.ling.store.get('settings');
     const version = await window.ling.app.version();
@@ -25,7 +27,7 @@
 
     function switchRow(label, desc, value, onChange) {
       const sw = el('div', { class: `switch${value ? ' on' : ''}` });
-      const row = el('div', { class: 'switch-row' }, [
+      const row = el('button', { class: 'switch-row', role: 'switch', 'aria-checked': String(value) }, [
         el('div', { class: 'col', style: 'gap:2px' }, [
           el('div', { style: 'font-size:13px;font-weight:600', text: label }),
           el('div', { class: 'muted', text: desc }),
@@ -35,19 +37,27 @@
       row.addEventListener('click', async () => {
         const next = !sw.classList.contains('on');
         sw.classList.toggle('on', next);
-        await onChange(next);
+        row.disabled = true;
+        try {
+          await onChange(next);
+          row.setAttribute('aria-checked', String(next));
+        } catch (error) {
+          sw.classList.toggle('on', !next);
+          window.ling.app.notify({ title: '设置保存失败', message: error.message });
+        } finally {
+          row.disabled = false;
+        }
       });
       return row;
     }
 
     async function saveSettings(patch) {
-      const next = { ...settings, ...patch };
-      Object.assign(settings, next);
-      await window.ling.store.set('settings', next);
-      App.applyTheme(next.theme);
+      const saved = await window.ling.store.set('settings', patch);
+      Object.assign(settings, saved);
+      App.applyTheme(settings.theme);
     }
 
-    const appearance = el('div', { class: 'card' }, [
+    const appearance = el('div', { class: 'card appearance' }, [
       el('h3', { text: '外观与动效' }),
       el('div', { class: 'field', style: 'margin-bottom:12px' }, [
         el('label', { text: '主题' }),
@@ -61,7 +71,9 @@
               title: t.name,
               onclick: async () => {
                 await saveSettings({ theme: t.id });
-                await App.refreshCurrent();
+                root.querySelectorAll('.swatch').forEach((button) => {
+                  button.classList.toggle('active', button.title === t.name);
+                });
               },
             })
           )
@@ -164,6 +176,16 @@
         ]),
       ]),
       switchRow(
+        '硬件加速',
+        'Windows 默认关闭以节省内存。大窗口滚动不流畅时可开启，退出并重新启动后生效。',
+        settings.hardwareAcceleration === true,
+        (v) => saveSettings({ hardwareAcceleration: v })
+      ),
+    ]);
+
+    const behavior = el('div', { class: 'card' }, [
+      el('h3', { text: '窗口与胶囊' }),
+      switchRow(
         '一直悬在最前',
         '收起的小条不会被别的窗口挡住',
         settings.alwaysOnTop !== false && settings.alwaysOnTopWhenDocked !== false,
@@ -200,14 +222,30 @@
         (v) => saveSettings({ pauseTopmostOnInput: v })
       ),
       switchRow(
+        '胶囊问候语',
+        '按时段和今日节奏轻轻问候你',
+        settings.capsuleAlive !== false,
+        (v) => saveSettings({ capsuleAlive: v })
+      ),
+      switchRow(
+        '随机短诗',
+        '偶尔在胶囊中显示一句短诗',
+        settings.capsulePoem !== false,
+        (v) => saveSettings({ capsulePoem: v })
+      ),
+    ]);
+
+    const activity = el('div', { class: 'card' }, [
+      el('h3', { text: '提醒与统计' }),
+      switchRow(
         '助手完成时提醒我',
         'Codex / Claude 等本地工具跑完时弹一下',
         settings.enableAiNotify === true,
         (v) => saveSettings({ enableAiNotify: v })
       ),
       switchRow(
-        '悄悄记下复制',
-        '复制先收进收件箱，有空再整理',
+        '监听剪贴板',
+        '将新复制的文本存入本地收件箱',
         settings.clipboardWatch !== false,
         (v) => saveSettings({ clipboardWatch: v })
       ),
@@ -218,20 +256,8 @@
         (v) => saveSettings({ clipboardNotify: v })
       ),
       switchRow(
-        '小条会说人话',
-        '按时段和今日节奏轻轻问候你',
-        settings.capsuleAlive !== false,
-        (v) => saveSettings({ capsuleAlive: v })
-      ),
-      switchRow(
-        '偶尔来一句短诗',
-        '多一点诗意，少一点机械',
-        settings.capsulePoem !== false,
-        (v) => saveSettings({ capsulePoem: v })
-      ),
-      switchRow(
-        '看看今日节律',
-        '在页签里看见自己的工作节奏',
+        '显示节律统计',
+        '在侧边栏显示节律入口',
         settings.showInsights !== false,
         async (v) => {
           await saveSettings({ showInsights: v });
@@ -250,7 +276,7 @@
     ]);
 
     const workflow = el('div', { class: 'card' }, [
-      el('h3', { text: '顺手一点' }),
+      el('h3', { text: '偏好与数据' }),
       el('div', { class: 'field', style: 'margin-bottom:12px' }, [
         el('label', { text: '打开时先看哪一页' }),
         el(
@@ -267,6 +293,7 @@
             ['pomodoro', '番茄钟'],
             ['papers', '论文'],
             ['ailog', 'AI 对话'],
+            ['shots', '截图'],
           ].map(([id, name]) =>
             el('option', {
               value: id,
@@ -310,6 +337,7 @@
           text: '备份',
           onclick: async () => {
             const r = await window.ling.store.exportWorkspace();
+            if (r.canceled) return;
             window.ling.app.notify({
               title: r.ok ? '已备份' : '备份失败',
               message: r.ok ? '文件已保存' : r.error || '',
@@ -322,6 +350,8 @@
           onclick: async () => {
             if (!confirm('恢复会覆盖当前待办和笔记，继续吗？')) return;
             const r = await window.ling.store.importWorkspace();
+            if (r.canceled) return;
+            if (r.ok) await App.refreshCurrent();
             window.ling.app.notify({
               title: r.ok ? '已恢复，建议重开一次' : '恢复失败',
               message: r.ok ? '' : r.error || '',
@@ -459,9 +489,25 @@
       ]),
     ]);
 
-    const grid = el('div', { class: 'col', style: 'gap:12px' });
-    grid.append(appearance, workflow, paperCard, editorCard, shotsCard);
-    root.appendChild(grid);
+    const groups = [
+      ['外观', appearance],
+      ['窗口', behavior],
+      ['提醒与统计', activity],
+      ['文件路径', paperCard, editorCard, shotsCard],
+      ['偏好与数据', workflow],
+    ];
+    const sections = groups.map(([, ...cards]) => el('div', { class: 'col' }, cards));
+    function selectGroup(index) {
+      selectedGroup = index;
+      sections.forEach((section, i) => {
+        section.hidden = i !== index;
+        buttons[i].setAttribute('aria-pressed', String(i === index));
+      });
+      document.getElementById('content').scrollTop = 0;
+    }
+    const buttons = groups.map(([name], i) => el('button', { text: name, onclick: () => selectGroup(i) }));
+    root.append(el('nav', { class: 'settings-nav', 'aria-label': '设置分组' }, buttons), ...sections);
+    selectGroup(selectedGroup);
 
     (async () => {
       try {

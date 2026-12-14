@@ -26,11 +26,12 @@
 
   /** Markdown 正文：长文折叠 */
   function mdBody(text) {
-    const html = LingMarkdown.renderMarkdown(text);
     const raw = String(text || '');
     const long = raw.length > 280 || raw.split('\n').length > 12;
+    const excerpt = long ? raw.slice(0, 280).split('\n', 12).join('\n') + '…' : raw;
+    const body = el('div', { class: 'md-preview ai-md', html: LingMarkdown.renderMarkdown(excerpt) });
     const wrap = el('div', { class: 'ai-md-wrap' + (long ? ' collapsed' : '') }, [
-      el('div', { class: 'md-preview ai-md', html }),
+      body,
     ]);
     if (long) {
       const btn = el('button', {
@@ -39,6 +40,7 @@
         onclick: (e) => {
           e.stopPropagation();
           const collapsed = wrap.classList.toggle('collapsed');
+          body.innerHTML = LingMarkdown.renderMarkdown(collapsed ? excerpt : raw);
           btn.textContent = collapsed ? '展开' : '收起';
         },
       });
@@ -106,13 +108,14 @@
   }
 
   async function render(root) {
+    const draft = root.querySelector('.ai-composer')?.querySelector('textarea')?.value || '';
     root.innerHTML = '';
     root.className = 'view ime-safe';
     sessions = await window.ling.ai.sessions();
     if (sid && !sessions.find((s) => s.id === sid)) sid = '';
     if (!sid && sessions[0]) sid = sessions[0].id;
     items = sid ? await window.ling.ai.items(sid) : [];
-    role = items.at(-1)?.role === 'q' ? 'a' : 'q';
+    if (!draft) role = items.at(-1)?.role === 'q' ? 'a' : 'q';
 
     // —— 左栏：会话（可搜索） ——
     const sideHost = el('div', { id: 'aiSideHost' });
@@ -400,7 +403,7 @@
     const ta = el('textarea', {
       class: 'textarea',
       style: 'min-height:72px',
-      placeholder: '支持 Markdown…',
+      placeholder: '支持 Markdown…', value: draft,
     });
     const roleButtons = ['q', 'a'].map((value) => el('button', {
       class: 'btn sm' + (role === value ? ' primary' : ''),
@@ -462,6 +465,13 @@
 
   window.AiLogView = {
     render,
+    release(root) {
+      repaintPending = null;
+      sessions = [];
+      items = [];
+      root.querySelector('.ai-main')?.remove();
+      root.querySelector('.ai-side > :first-child')?.remove();
+    },
     setPending,
     clearPending,
     getSessionId,

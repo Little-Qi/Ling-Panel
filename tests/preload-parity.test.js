@@ -176,7 +176,7 @@ test('preload 的事件白名单与 app.js 实际监听的通道一致', () => {
   const m = preloadSrc.match(/const allowed = new Set\(\[([\s\S]*?)\]\)/);
   assert.ok(m, '应能找到 preload 的 allowed 集合');
   const allowed = [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]);
-  const used = [...appSrc.matchAll(/on\('([^']+)'/g)].map((x) => x[1]);
+  const used = [...appSrc.matchAll(/\bon\('([^']+)'/g)].map((x) => x[1]);
   const notAllowed = used.filter((c) => !allowed.includes(c));
   assert.deepStrictEqual(notAllowed, [], `app.js 监听了未放行的通道：${notAllowed.join(', ')}`);
 });

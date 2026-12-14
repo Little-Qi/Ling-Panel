@@ -1,112 +1,6 @@
 const { BrowserWindow, screen, Tray, Menu, nativeImage } = require('electron');
 const path = require('path');
 const fs = require('fs');
-const { spawn } = require('child_process');
-
-/** Windows：关掉 DWM 非客户区渲染，尽量减弱矩形阴影 */
-function disableWindowsShadow(win) {
-  if (process.platform !== 'win32' || !win || win.isDestroyed()) return;
-  try {
-    const buf = win.getNativeWindowHandle();
-    if (!buf || buf.length < 8) return;
-    const hwnd = '0x' + buf.readBigUInt64LE(0).toString(16);
-    const script = `
-$src = @'
-using System;
-using System.Runtime.InteropServices;
-public static class LingDwm {
-  [DllImport("dwmapi.dll")]
-  public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int size);
-  [DllImport("user32.dll")]
-  public static extern int SetWindowRgn(IntPtr hwnd, IntPtr hRgn, bool bRedraw);
-  [DllImport("gdi32.dll")]
-  public static extern IntPtr CreateRoundRectRgn(int x1, int y1, int x2, int y2, int w, int h);
-  [DllImport("user32.dll")]
-  public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
-}
-'@
-try { Add-Type -TypeDefinition $src -ErrorAction Stop } catch {}
-$h = [IntPtr]::new(${hwnd})
-$p = 1
-[void][LingDwm]::DwmSetWindowAttribute($h, 2, [ref]$p, 4)
-$c = 0
-[void][LingDwm]::DwmSetWindowAttribute($h, 35, [ref]$c, 4)
-[void][LingDwm]::DwmSetWindowAttribute($h, 34, [ref]$c, 4)
-`;
-    spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      windowsHide: true,
-      stdio: 'ignore',
-    }).on('error', () => {});
-  } catch (err) {
-    console.error('[dwm] disable shadow failed', err.message);
-  }
-}
-
-/**
- * Windows 上 DWM 阴影只能尽量削弱，无法在 Electron 内彻底关闭。
- * 不用 SetWindowRgn：GDI 区域无抗锯齿，且 DPI 下易裁歪（边缘毛躁/不对称）。
- * 圆角交给渲染进程 CSS（Chromium 抗锯齿），窗口保持 transparent。
- */
-function disableWindowsShadow(win) {
-  if (process.platform !== 'win32' || !win || win.isDestroyed()) return;
-  try {
-    const buf = win.getNativeWindowHandle();
-    if (!buf || buf.length < 8) return;
-    const hwnd = '0x' + buf.readBigUInt64LE(0).toString(16);
-    const script = `
-$src = @'
-using System;
-using System.Runtime.InteropServices;
-public static class LingDwm {
-  [DllImport("dwmapi.dll")]
-  public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int size);
-}
-'@
-try { Add-Type -TypeDefinition $src -ErrorAction Stop } catch {}
-$h = [IntPtr]::new(${hwnd})
-$p = 1
-[void][LingDwm]::DwmSetWindowAttribute($h, 2, [ref]$p, 4)
-`;
-    spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      windowsHide: true,
-      stdio: 'ignore',
-    }).on('error', () => {});
-  } catch (err) {
-    console.error('[dwm] disable shadow failed', err.message);
-  }
-}
-
-/** 不再做 HWND 裁形；保留空实现避免旧调用报错 */
-function applyWindowPillShape() {}
-
-/** 确保没有残留 region */
-function clearWindowShape(win) {
-  if (process.platform !== 'win32' || !win || win.isDestroyed()) return;
-  try {
-    const buf = win.getNativeWindowHandle();
-    if (!buf || buf.length < 8) return;
-    const hwnd = '0x' + buf.readBigUInt64LE(0).toString(16);
-    const script = `
-$src = @'
-using System;
-using System.Runtime.InteropServices;
-public static class LingRgnClear {
-  [DllImport("user32.dll")]
-  public static extern int SetWindowRgn(IntPtr hwnd, IntPtr hRgn, bool bRedraw);
-}
-'@
-try { Add-Type -TypeDefinition $src -ErrorAction Stop } catch {}
-$h = [IntPtr]::new(${hwnd})
-[void][LingRgnClear]::SetWindowRgn($h, [IntPtr]::Zero, $true)
-`;
-    spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      windowsHide: true,
-      stdio: 'ignore',
-    }).on('error', () => {});
-  } catch (err) {
-    console.error('[shape] clear failed', err.message);
-  }
-}
 
 /**
  * 灵动面板窗口
@@ -125,8 +19,8 @@ class PanelWindow {
     this.win = null;
     this.tray = null;
     this.state = 'compact';
+    this.isQuitting = false;
     this.inputFocus = false;
-    this._resizeToken = 0;
     this._blurTimer = null;
   }
 
@@ -145,14 +39,17 @@ class PanelWindow {
       y: b.y,
       width: b.width,
       height: b.height,
+      minWidth: startExpanded ? 520 : 0,
+      minHeight: startExpanded ? 360 : 0,
       show: false,
       frame: false,
       thickFrame: false,
       resizable: startExpanded,
       maximizable: false,
       fullscreenable: false,
-      skipTaskbar: startExpanded ? false : true,
-      alwaysOnTop: true,
+      skipTaskbar: !startExpanded,
+      focusable: process.platform !== 'win32' || startExpanded,
+      alwaysOnTop: this.wantsTopmost(),
       // 真·四角透明：窗口无底色，只有页面胶囊着色
       transparent: true,
       backgroundColor: '#00000000',
@@ -168,93 +65,59 @@ class PanelWindow {
     });
 
     this._lastDragEnd = 0;
-    this._watchdog = null;
     this._edgePoll = null;
     this.edgeHidden = false;
     this._edgeIdleTimer = null;
     this._draggingWindow = false;
 
-    this.applyTopmost(true);
-    this.win.setSkipTaskbar(this.state === 'compact');
-    this.win.setAlwaysOnTop(true, 'screen-saver');
-    try {
-      this.win.setHasShadow(false);
-    } catch (_) {}
-
-    // show 后立刻禁用 DWM 阴影
-    this.win.once('ready-to-show', () => disableWindowsShadow(this.win));
-    setTimeout(() => disableWindowsShadow(this.win), 400);
-    setTimeout(() => disableWindowsShadow(this.win), 1200);
-
     const query = { mode: this.state };
-    this.win.loadFile(this.rendererPath, { query });
-    this.win.webContents.session.clearCache().catch(() => {});
-
-    // 尺寸看门狗：收起态一旦被撑大立刻拉回
-    const enforceCompactSize = () => {
-      if (!this.win || this.win.isDestroyed()) return;
-      if (this.state !== 'compact') return;
-      const cur = this.win.getBounds();
-      const target = this.compactBounds();
-      const maxW = target.width + 24;
-      const maxH = target.height + 24;
-      if (cur.width > maxW || cur.height > maxH) {
-        this.win.setBounds({
-          x: cur.x,
-          y: cur.y,
-          width: target.width,
-          height: target.height,
-        });
-        console.log('[panel] watchdog clamped compact size', cur, '->', target.width, target.height);
+    if (options.tab) query.tab = options.tab;
+    // 网页交给系统浏览器，工作台不再为每个链接常驻一个渲染进程。
+    this.win.webContents.setWindowOpenHandler(({ url }) => {
+      if (/^https?:\/\//i.test(url)) {
+        require('electron').shell.openExternal(url).catch((error) => console.warn('[link]', error.message));
       }
-    };
-    this.win.on('resize', enforceCompactSize);
-    this.win.on('move', enforceCompactSize);
-    this._watchdog = setInterval(enforceCompactSize, 200);
-
-    // 贴边自动隐藏：光标轮询
-    this._edgePoll = setInterval(() => this.tickEdgeAutoHide(), 180);
+      return { action: 'deny' };
+    });
+    this.win.loadFile(this.rendererPath, { query });
 
     this.win.once('ready-to-show', () => {
       if (!this.win || this.win.isDestroyed()) return;
-      disableWindowsShadow(this.win);
-      this.applyTopmost(true);
-      this.win.show();
-      this.win.focus();
+      this.applyTopmost();
+      if (this.state === 'expanded') {
+        this.win.show();
+        this.win.focus();
+      } else {
+        this.win.showInactive();
+      }
       this.win.moveTop();
-      clearWindowShape(this.win);
-      disableWindowsShadow(this.win);
-      setTimeout(() => {
-        if (!this.win || this.win.isDestroyed()) return;
-        this.win.webContents
-          .executeJavaScript(`({
-            mode: window.App && window.App.mode,
-            bodyMode: document.body.dataset.mode,
-            expandedHidden: document.getElementById('expanded') && document.getElementById('expanded').hidden,
-            compactHidden: document.getElementById('compact') && document.getElementById('compact').hidden,
-            hasTabs: !!document.querySelector('.tabs')
-          })`)
-          .then((info) => {
-            const bb2 = this.win.getBounds();
-            console.log('[panel] ready', JSON.stringify({ ...info, bounds: bb2, state: this.state }));
-          })
-          .catch((e) => console.error('[panel] ready-check failed', e.message));
-      }, 600);
+      this.win.setSkipTaskbar(this.state === 'compact');
+      this.updateEdgePolling();
     });
 
+    // 任务栏关闭、Alt+F4 和最小化都回到胶囊，只有退出应用才销毁窗口。
+    this.win.on('close', (event) => {
+      if (this.isQuitting) return;
+      event.preventDefault();
+      this.collapse();
+    });
+    this.win.on('minimize', () => {
+      if (!this.isQuitting) this.collapse();
+    });
     this.win.on('closed', () => {
-      if (this._watchdog) clearInterval(this._watchdog);
+      this.clearBlurTimer();
       if (this._edgePoll) clearInterval(this._edgePoll);
       if (this._edgeIdleTimer) clearTimeout(this._edgeIdleTimer);
-      this._watchdog = null;
       this._edgePoll = null;
       this.edgeHidden = false;
+      this.state = 'compact';
+      this.inputFocus = false;
       this.win = null;
     });
 
     this.win.on('focus', () => {
       this.clearBlurTimer();
-      this.applyTopmost(true);
+      this.applyTopmost();
     });
 
     this.win.on('blur', () => {
@@ -270,11 +133,6 @@ class PanelWindow {
         }
       }, 350);
     });
-
-    this.win.on('closed', () => {
-      this.win = null;
-    });
-
 
     this.win.webContents.on('render-process-gone', (_e, details) => {
       console.error('[panel] renderer gone', details);
@@ -451,7 +309,7 @@ class PanelWindow {
   }
 
   /** 当前收起态视觉尺寸（横/竖） */
-  compactPillSize(display) {
+  compactPillSize() {
     const s = this.settings;
     if (this.isVerticalDock()) {
       const w = Math.min(Math.max(Number(s.compactVerticalWidth) || 44, 32), 64);
@@ -505,41 +363,6 @@ class PanelWindow {
         break;
     }
 
-    return { x, y, width, height };
-  }
-
-  /** 仅按 dock + 指定显示器换位置，保持 width/height */
-  compactPositionOnly(width, height, display) {
-    const s = this.settings;
-    const d = display || this.getPanelDisplay();
-    const wa = d.workArea;
-    const dock = s.dock || 'top-center';
-    let x = wa.x + Math.round((wa.width - width) / 2);
-    let y = wa.y + 4;
-    switch (dock) {
-      case 'top-left':
-        x = wa.x + 16;
-        y = wa.y + 4;
-        break;
-      case 'top-right':
-        x = wa.x + wa.width - width - 16;
-        y = wa.y + 4;
-        break;
-      case 'left-edge':
-        x = wa.x + 8;
-        y = wa.y + Math.round(wa.height / 2 - height / 2);
-        break;
-      case 'right-edge':
-        x = wa.x + wa.width - width - 8;
-        y = wa.y + Math.round(wa.height / 2 - height / 2);
-        break;
-      case 'float-center':
-        x = wa.x + Math.round((wa.width - width) / 2);
-        y = wa.y + Math.round((wa.height - height) / 2);
-        break;
-      default:
-        break;
-    }
     return { x, y, width, height };
   }
 
@@ -649,46 +472,18 @@ class PanelWindow {
     const current = this.win.getBounds();
     const display = this.displayForBounds(current);
     const dock = this.resolveDockFromBounds(current);
-    const s = this.settings;
     const shared = this.isSharedDockEdge(display, dock);
-    const vertical = this.isVerticalDock(dock);
-
-    let width = current.width;
-    let height = current.height;
-    if (this.state !== 'expanded') {
-      const size = this.compactPillSize();
-      // dock 切换时按横/竖目标尺寸吸附，避免竖边仍用横条尺寸
-      width = size.width;
-      height = size.height;
-    }
-
-    const nextSettings = {
-      ...s,
+    // 换边时先切换停靠方向，避免把原方向的宽高写回新方向的尺寸设置。
+    this.store.setSection('settings', {
       dock,
       floatCenter: dock === 'float-center',
       dockDisplayId: display.id,
-    };
-    if (this.state !== 'expanded') {
-      if (vertical) {
-        nextSettings.compactVerticalWidth = Math.min(Math.max(width - 8, 32), 64);
-        nextSettings.compactVerticalHeight = Math.min(Math.max(height - 8, 80), 280);
-      } else {
-        nextSettings.compactWidth = Math.min(Math.max(width - 8, 140), 260);
-        nextSettings.compactHeight = Math.min(Math.max(height - 8, 28), 44);
-      }
-    }
-    this.store.setSection('settings', nextSettings);
-
-    let target;
-    if (this.state === 'expanded') {
-      target = this.expandedBounds(display);
-    } else {
-      target = this.compactPositionOnly(width, height, display);
-    }
+    });
+    const target = this.state === 'expanded' ? this.expandedBounds(display) : this.compactBounds(display);
     this.win.setBounds(target);
-    if (!this.inputFocus) this.applyTopmost(true);
+    if (!this.inputFocus) this.applyTopmost();
     this.win.webContents.send('settings:updated', this.settings);
-    this.refreshWindowShape();
+    this.updateEdgePolling();
     // 通知渲染层切换横/竖胶囊
     this.win.webContents.send('panel:orient', { vertical: this.isVerticalDock() });
     console.log(
@@ -705,11 +500,15 @@ class PanelWindow {
     return { ok: true, dock, bounds: target, state: this.state, displayId: display.id, sharedEdge: shared };
   }
 
-  /** 仅削弱 DWM 阴影；圆角由 CSS 负责，不做 HWND 裁形 */
-  refreshWindowShape() {
-    if (!this.win || this.win.isDestroyed()) return;
-    clearWindowShape(this.win);
-    disableWindowsShadow(this.win);
+  // 仅在可贴边的胶囊上追踪光标。切屏或停靠设置变化时重新判断接缝。
+  updateEdgePolling() {
+    if (this._edgePoll) clearInterval(this._edgePoll);
+    if (this._edgeIdleTimer) clearTimeout(this._edgeIdleTimer);
+    this._edgePoll = null;
+    this._edgeIdleTimer = null;
+    if (this.state !== 'compact' || this.settings.edgeAutoHide === false || this.settings.dock === 'float-center') return;
+    this._edgePoll = setInterval(() => this.tickEdgeAutoHide(), 150);
+    this.tickEdgeAutoHide();
   }
 
   /** 计算收起态「贴边隐藏」时的 bounds（相对面板所在显示器） */
@@ -800,8 +599,8 @@ class PanelWindow {
       this._edgeIdleTimer = null;
     }
     const target = this.compactBounds();
-    this._setBoundsImmediate(target);
-    this.applyTopmost(true);
+    this.win.setPosition(target.x, target.y);
+    this.applyTopmost();
     this.win.webContents.send('panel:edge', { hidden: false });
   }
 
@@ -816,8 +615,8 @@ class PanelWindow {
     if (this.isSharedDockEdge(display, dock)) return;
     this.edgeHidden = true;
     const target = this.edgeHiddenBounds();
-    this._setBoundsImmediate(target);
-    this.applyTopmost(true);
+    this.win.setPosition(target.x, target.y);
+    this.applyTopmost();
     this.win.webContents.send('panel:edge', { hidden: true });
   }
 
@@ -896,13 +695,7 @@ class PanelWindow {
     if (!this.win || this.win.isDestroyed()) return false;
     this.markDragging(true);
     const b = this.win.getBounds();
-    let width = b.width;
-    let height = b.height;
-    if (this.state !== 'expanded') {
-      const t = this.compactBounds();
-      width = t.width;
-      height = t.height;
-    }
+    const { width } = b;
     let x = b.x + Math.round(dx);
     let y = b.y + Math.round(dy);
 
@@ -930,11 +723,15 @@ class PanelWindow {
 
     x = Math.min(Math.max(x, minX - width + 32), maxX - 32);
     y = Math.min(Math.max(y, minY - 4), maxY - 20);
-    this.win.setBounds({ x, y, width, height });
+    this.win.setPosition(x, y);
     return true;
   }
 
-  applyTopmost(enabled) {
+  wantsTopmost(s = this.settings) {
+    return s.alwaysOnTop !== false || (this.state === 'compact' && s.alwaysOnTopWhenDocked !== false);
+  }
+
+  applyTopmost(enabled = this.wantsTopmost()) {
     if (!this.win || this.win.isDestroyed()) return;
     if (enabled) {
       // screen-saver：高于普通 floating，确保压在浏览器/IDE 之上
@@ -959,7 +756,7 @@ class PanelWindow {
     if (!this.win || this.win.isDestroyed()) return;
     this.inputFocus = false;
     // 输入结束后立刻恢复悬浮
-    this.applyTopmost(true);
+    this.applyTopmost();
   }
 
   syncRendererState(state, tab) {
@@ -967,31 +764,32 @@ class PanelWindow {
   }
 
   async expand(tab) {
-    if (!this.win || this.win.isDestroyed()) return false;
+    if (this.isQuitting) return false;
+    if (!this.win || this.win.isDestroyed()) {
+      this.create({ startExpanded: true, tab });
+      return true;
+    }
     if (Date.now() - (this._lastDragEnd || 0) < 400) {
       console.log('[panel] expand ignored: just dragged');
       return false;
     }
     this.clearBlurTimer();
     this.edgeHidden = false;
-    if (this._edgeIdleTimer) {
-      clearTimeout(this._edgeIdleTimer);
-      this._edgeIdleTimer = null;
-    }
     this.state = 'expanded';
+    this.updateEdgePolling();
     const b = this.expandedBounds();
+    if (process.platform === 'win32' && !this.win.isFocusable()) this.win.setFocusable(true);
+    if (this.win.isMinimized()) this.win.restore();
     this.win.setResizable(true);
+    this.win.setBounds(b);
     this.win.setMinimumSize(520, 360);
-    this.win.setSkipTaskbar(false);
-
     this.syncRendererState('expanded', tab || this.settings.defaultTab || 'home');
-    this._setBoundsImmediate(b);
-    clearWindowShape(this.win);
     this.win.show();
     this.win.focus();
     this.win.moveTop();
+    this.win.setSkipTaskbar(false);
     if (!this.inputFocus) {
-      this.applyTopmost(true);
+      this.applyTopmost();
     }
     this.win.webContents.send('panel:edge', { hidden: false });
     return true;
@@ -1003,25 +801,19 @@ class PanelWindow {
     this.state = 'compact';
     this.inputFocus = false;
     this.edgeHidden = false;
+    // Windows 的 setFocusable(false) 会设置 WS_EX_NOACTIVATE，使可见胶囊也不占任务栏。
+    if (process.platform === 'win32' && this.win.isFocusable()) this.win.setFocusable(false);
+    if (this.win.isMinimized()) this.win.restore();
     const b = this.compactBounds();
     this.win.setMinimumSize(0, 0);
     this.syncRendererState('compact');
-    this._setBoundsImmediate(b);
+    this.win.setBounds(b);
     this.win.setResizable(false);
-    this.win.setSkipTaskbar(true);
-    this.applyTopmost(true);
-    this.win.showInactive();
+    this.applyTopmost();
+    if (!this.win.isVisible()) this.win.showInactive();
     this.win.moveTop();
-    setTimeout(() => this.refreshWindowShape(), 50);
-    // 收起后按设置自动贴边隐藏
-    if (this.edgeAutoHideEnabled) {
-      if (this._edgeIdleTimer) clearTimeout(this._edgeIdleTimer);
-      const delay = Math.min(Math.max(Number(this.settings.edgeHideDelayMs) || 1800, 400), 8000);
-      this._edgeIdleTimer = setTimeout(() => {
-        this._edgeIdleTimer = null;
-        this.tickEdgeAutoHide();
-      }, Math.min(delay, 1200));
-    }
+    this.win.setSkipTaskbar(true);
+    this.updateEdgePolling();
     return true;
   }
 
@@ -1030,41 +822,11 @@ class PanelWindow {
     return this.expand(tab);
   }
 
-  /**
-   * 立即设置 bounds（可用短动画，但保证最终到位）
-   */
-  _setBoundsImmediate(target) {
-    if (!this.win || this.win.isDestroyed()) return;
-    const token = ++this._resizeToken;
-    const start = this.win.getBounds();
-    const duration = 140;
-    const t0 = Date.now();
-
-    const step = () => {
-      if (token !== this._resizeToken || !this.win || this.win.isDestroyed()) return;
-      const p = Math.min(1, (Date.now() - t0) / duration);
-      const e = 1 - Math.pow(1 - p, 3);
-      this.win.setBounds({
-        x: Math.round(start.x + (target.x - start.x) * e),
-        y: Math.round(start.y + (target.y - start.y) * e),
-        width: Math.round(start.width + (target.width - start.width) * e),
-        height: Math.round(start.height + (target.height - start.height) * e),
-      });
-      if (p < 1) setTimeout(step, 16);
-      else this.win.setBounds(target);
-    };
-    step();
-  }
-
   applySettings(nextSettings) {
     const merged = { ...this.settings, ...(nextSettings || {}) };
     if (!this.win || this.win.isDestroyed()) return;
 
-    if (merged.alwaysOnTop !== false) {
-      if (!this.inputFocus) this.applyTopmost(true);
-    } else if (this.state === 'compact') {
-      this.applyTopmost(merged.alwaysOnTopWhenDocked !== false);
-    }
+    if (!this.inputFocus) this.applyTopmost(this.wantsTopmost(merged));
 
     // 设置里切换显示器时，按 dockDisplayId 定位
     let display = this.getPanelDisplay();
@@ -1075,14 +837,14 @@ class PanelWindow {
       } catch (_) {}
     }
 
-    this.edgeHidden = false;
-    if (this.state === 'compact') {
-      this.win.setBounds(this.compactBounds(display));
-      setTimeout(() => this.refreshWindowShape(), 20);
-    } else {
-      this.win.setBounds(this.expandedBounds(display));
-      clearWindowShape(this.win);
+    const target = this.state === 'compact' ? this.compactBounds(display) : this.expandedBounds(display);
+    const bounds = this.win.getBounds();
+    if (['x', 'y', 'width', 'height'].some((key) => target[key] !== bounds[key])) {
+      if (this.edgeHidden) this.send('panel:edge', { hidden: false });
+      this.edgeHidden = false;
+      this.win.setBounds(target);
     }
+    this.updateEdgePolling();
     this.win.webContents.send('settings:updated', merged);
     this.win.webContents.send('panel:orient', { vertical: this.isVerticalDock(merged.dock) });
   }
@@ -1094,9 +856,4 @@ class PanelWindow {
   }
 }
 
-module.exports = {
-  PanelWindow,
-  disableWindowsShadow,
-  applyWindowPillShape,
-  clearWindowShape,
-};
+module.exports = { PanelWindow };

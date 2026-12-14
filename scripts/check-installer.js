@@ -26,19 +26,21 @@ function fail(message) {
 
 if (!fs.existsSync(dist)) fail('dist 不存在，构建没有产出。');
 
-const installers = fs
-  .readdirSync(dist)
-  .filter((name) => /^LingPanel-.*-setup\.exe$/i.test(name))
-  .map((name) => {
-    const file = path.join(dist, name);
-    const stat = fs.statSync(file);
-    return { name, file, size: stat.size, mtime: stat.mtimeMs };
-  })
-  .sort((a, b) => b.mtime - a.mtime);
+const { version, build } = require('../package.json');
+const name = 'LingPanel-' + version + '-setup.exe';
+const file = path.join(dist, name);
+if (!fs.existsSync(file)) fail('缺少当前版本的安装包 ' + name);
+const latest = { name, file, size: fs.statSync(file).size };
+const app = path.join(dist, 'win-unpacked', build.productName + '.exe');
+const { NtExecutable, NtExecutableResource, Resource } = require('resedit');
+const resources = NtExecutableResource.from(NtExecutable.from(fs.readFileSync(app)));
+const [info] = Resource.VersionInfo.fromEntries(resources.entries);
+const languages = info?.getAllLanguagesForStringValues() || [];
+if (!languages.length || languages.some((language) => {
+  const values = info.getStringValues(language);
+  return values.ProductVersion !== version || values.FileVersion !== version || values.ProductName !== build.productName;
+})) fail('主程序版本信息与 package.json 不一致');
 
-if (installers.length === 0) fail('dist 里没有找到 LingPanel-*-setup.exe。');
-
-const latest = installers[0];
 const mb = (n) => (n / 1024 / 1024).toFixed(1) + ' MB';
 
 // 安装包至少要包含压缩后的 Electron 运行时；残缺包通常只有几百 KB。

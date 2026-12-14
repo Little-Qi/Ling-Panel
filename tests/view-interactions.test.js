@@ -228,10 +228,14 @@ test('会话翻页可打开旧会话，切换 Q/A 和收到剪贴时保留手写
 test('论文扫描期间可以切页，文献库可以翻页并搜索第 81 份以后的记录', async () => {
   let finish;
   const files = Array.from({ length: 83 }, (_, n) => ({ fileName: 'Paper-' + n, title: 'Paper ' + n, topic: 'Topic' }));
-  const p = panel(['papers'], { paper: {
-    info: async () => ({ root: 'papers', downloads: 'downloads', topics: [], venues: [] }),
-    scan: () => new Promise((r) => { finish = r; }), listIgnored: async () => [], list: async () => files,
-  } });
+  const p = panel(['papers', 'home'], {
+    home: { overview: async () => lists.homeOverview({ getSection: () => undefined }) },
+    clip: { summary: async () => ({ inbox: [], inboxCount: 0, clipCount: 0 }) },
+    paper: {
+      info: async () => ({ root: 'papers', downloads: 'downloads', topics: [], venues: [] }),
+      scan: () => new Promise((r) => { finish = r; }), listIgnored: async () => [], list: async () => files,
+    },
+  });
   await p.app.go('papers');
   assert.equal(typeof finish, 'function');
   await p.app.go('home');
@@ -251,4 +255,51 @@ test('论文扫描期间可以切页，文献库可以翻页并搜索第 81 份�
   input.dispatch('input', { target: input });
   assert.match(root.textContent, /Paper-82/);
   assert.doesNotMatch(root.textContent, /Paper-81/);
+});
+
+test('截图按可见范围加载，滚动到末尾、返回和离开页面均不保留整条图片带', async () => {
+  const files = Array.from({ length: 250 }, (_, i) => ({
+    id: String(i), at: 250 - i, name: i + '.png', path: i + '.png',
+  }));
+  const store = { getSection: () => undefined };
+  const p = panel(['shots', 'home'], {
+    shot: { info: async () => ({}), list: async () => files },
+    home: { overview: async () => ({ ...lists.homeOverview(store), clipboard: lists.clipSummary(store) }) },
+  });
+  await p.app.go('shots');
+  const root = p.byId('view-shots');
+  const strip = root.querySelector('.shot-strip');
+  assert.ok(strip.childNodes.length < 15);
+  strip.clientWidth = 650;
+  strip.scrollLeft = 246 * 184;
+  strip.dispatch('scroll');
+  assert.ok(strip.childNodes.some((node) => node.title.startsWith('249.png')));
+  assert.ok(strip.childNodes.length < 15);
+  strip.scrollLeft = 0;
+  strip.dispatch('scroll');
+  assert.ok(strip.childNodes.some((node) => node.title.startsWith('0.png')));
+  await p.app.go('home');
+  assert.equal(root.childNodes.length, 0);
+});
+
+test('同一轮快速切换只渲染最后一次请求，中文输入法选词不会提交速记', async () => {
+  let reads = 0;
+  let writes = 0;
+  const store = { getSection: () => undefined };
+  const p = panel(['shots', 'home'], {
+    shot: { info: async () => ({}), list: async () => { reads++; return []; } },
+    home: { overview: async () => ({ ...lists.homeOverview(store), clipboard: lists.clipSummary(store) }) },
+    todo: { create: async () => { writes++; }, openCount: async () => 0 },
+  });
+  await Promise.all([p.app.go('shots'), p.app.go('home')]);
+  assert.equal(reads, 0);
+  const input = p.byId('homeQuickTodo');
+  input.value = '速记';
+  input.dispatch('keydown', { key: 'Enter', isComposing: true });
+  assert.equal(writes, 0);
+  input.dispatch('keydown', { key: 'Enter' });
+  input.dispatch('keydown', { key: 'Enter' });
+  await new Promise(setImmediate);
+  assert.equal(writes, 1);
+  assert.equal(input.value, '');
 });

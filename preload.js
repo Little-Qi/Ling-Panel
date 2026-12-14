@@ -121,7 +121,6 @@ contextBridge.exposeInMainWorld('ling', {
       const allowed = new Set([
         'panel:state',
         'panel:blur',
-        'panel:will-expand',
         'panel:will-collapse',
         'settings:updated',
         'notify:ai',

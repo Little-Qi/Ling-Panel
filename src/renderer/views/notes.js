@@ -4,7 +4,7 @@
   let selectedId = null;
   let previewOn = true;
 
-  const PAGE_SIZE = 50;
+  const PAGE_SIZE = 24;
   let query = '';
   let offset = 0;
   let flushEdits = async () => {};
@@ -156,7 +156,7 @@
 
     const listTitle = el('h3');
     const listBox = el('div', { class: 'col', style: 'gap:4px' });
-    const listCol = el('div', { class: 'card', style: 'overflow:auto;max-height:420px' }, [listTitle, listBox]);
+    const listCol = el('div', { class: 'card note-list' }, [listTitle, listBox]);
     let listRequest = 0;
     let currentRowTitle;
     function paintList(page) {
@@ -236,12 +236,17 @@
     const previewCol = el('div', { class: 'card', hidden: !previewOn }, [el('h3', { text: '预览' }), preview]);
 
     layout.append(listCol, editorCol, previewCol);
-    if (!previewOn) {
-      layout.style.gridTemplateColumns = '200px 1fr';
-    }
+    if (!previewOn) layout.classList.add('editor-only');
 
     root.append(toolbar, layout);
   }
 
-  window.NotesView = { render: renderNotes };
+  window.NotesView = {
+    render: renderNotes,
+    release(root) {
+      // 未写入磁盘的文本始终保留在编辑框内。
+      const preview = root.querySelector('.md-preview');
+      if (preview) preview.innerHTML = '';
+    },
+  };
 })();

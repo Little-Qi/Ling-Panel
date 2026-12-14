@@ -31,6 +31,17 @@ if (!gotLock) {
   app.quit();
 } else {
   const store = new Store();
+  // 透明小窗默认采用软件合成，减少 Windows 上常驻的图形进程内存。
+  // Electron 初始化前读取一次。异常工作区交给 ready 后的恢复流程处理。
+  if (process.platform === 'win32') {
+    let accelerated = false;
+    try {
+      accelerated = store.getSection('settings')?.hardwareAcceleration === true;
+    } catch (error) {
+      console.warn('[boot] graphics preference unavailable:', error.message);
+    }
+    if (!accelerated) app.disableHardwareAcceleration();
+  }
   let panel = null;
   let notifyServer = null;
   const activity = new activityTracker.ActivityTracker({ store });
@@ -177,33 +188,19 @@ if (!gotLock) {
       store, ids, action, (writeChars) => activityTracker.applySample(store.getSection('activity'), { writeChars })
     ));
     ipcMain.handle('clip:summary', () => clipSummary(store));
-    ipcMain.handle('home:overview', () => homeOverview(store));
+    ipcMain.handle('home:overview', () => ({ ...homeOverview(store), clipboard: clipSummary(store) }));
     ipcMain.handle('store:get', (_e, key) => store.getSection(key));
     ipcMain.handle('store:set', (_e, key, value) => {
       const next = store.setSection(key, value);
-      if (key === 'settings' && panel) {
-        panel.applySettings(value);
-      }
-      if (key === 'settings') {
-        // 开关全局键数钩子
-        try {
-          const want = next.settings.enableKeyHook === true;
-          if (want && !keyHook) {
-            keyHook = typingCounter.startKeyHook(require('./src/main/store').dataDir());
-            console.log('[typing] global key hook on');
-          } else if (!want && keyHook) {
-            keyHook.stop();
-            keyHook = null;
-            console.log('[typing] global key hook off');
-          }
-        } catch (err) {
-          console.error('[typing] toggle hook failed', err && err.message);
-        }
-      }
-      return next;
+      if (key === 'settings') applyRuntimeSettings();
+      return next[key];
     });
     ipcMain.handle('store:all', () => store.load());
-    ipcMain.handle('store:reset', () => store.reset());
+    ipcMain.handle('store:reset', () => {
+      store.reset();
+      applyRuntimeSettings();
+      return true;
+    });
     ipcMain.handle('store:paths', () => ({
       dataDir: dataDir(),
       workspaceFile: storePath(),
@@ -246,6 +243,7 @@ if (!gotLock) {
       if (result.canceled || !result.filePaths[0]) return { ok: false, canceled: true };
       try {
         const backup = store.importFile(result.filePaths[0]);
+        applyRuntimeSettings();
         return { ok: true, path: result.filePaths[0], backup };
       } catch (err) {
         return { ok: false, error: String(err.message || err) };
@@ -294,7 +292,7 @@ if (!gotLock) {
     });
 
     ipcMain.handle('todo:list', () => store.getSection('todos') || []);
-    ipcMain.handle('todo:board', (_e, pages, expandDone) => groupPages(store.getSection('todos'), 'status', pages, expandDone));
+    ipcMain.handle('todo:board', (_e, pages, expandDone) => groupPages(store.getSection('todos'), 'status', pages, expandDone, 12));
     ipcMain.handle('todo:open-count', () => store.getSection('todos').reduce((n, t) => n + (t.status !== 'done'), 0));
     ipcMain.handle('todo:clear-done', () => {
       store.setSection('todos', store.getSection('todos').filter((t) => t.status !== 'done'));
@@ -330,7 +328,7 @@ if (!gotLock) {
       return true;
     });
     ipcMain.handle('todo:workflows', () => store.getSection('workflows'));
-    ipcMain.handle('todo:set-workflows', (_e, workflows) => store.setSection('workflows', workflows));
+    ipcMain.handle('todo:set-workflows', (_e, workflows) => store.setSection('workflows', workflows).workflows);
 
     ipcMain.handle('note:list', () => store.getSection('notes') || []);
     ipcMain.handle('note:page', (_e, opts) => notePage(store.getSection('notes'), opts));
@@ -440,7 +438,7 @@ if (!gotLock) {
     });
 
     ipcMain.handle('pomodoro:get', () => store.getSection('pomodoro'));
-    ipcMain.handle('pomodoro:save', (_e, data) => store.setSection('pomodoro', data));
+    ipcMain.handle('pomodoro:save', (_e, data) => store.setSection('pomodoro', data).pomodoro);
 
     const downloadsDir = () => {
       const s = store.getSection('settings') || {};
@@ -730,14 +728,15 @@ if (!gotLock) {
     const { clipboard } = require('electron');
     let last = '';
     try {
-      last = clipboard.readText('clipboard') || '';
+      const previous = clipboard.readText('clipboard') || '';
+      if (previous.length <= 20000) last = previous;
     } catch (_) {}
     const timer = setInterval(() => {
       try {
         const s = storeRef.getSection('settings') || {};
         if (s.clipboardWatch === false) return;
         const text = clipboard.readText('clipboard') || '';
-        if (!text || text === last || text.trim().length < 2 || text.length > 20000) return;
+        if (!text || text.length > 20000 || text === last || text.trim().length < 2) return;
         const payload = {
           inboxId: uid('in'),
           text,
@@ -807,11 +806,44 @@ if (!gotLock) {
 
   let clipTimer = null;
 
-  app.on('second-instance', () => {
-    if (panel) {
-      panel.expand();
-      if (panel.win) panel.win.focus();
+  function applyRuntimeSettings() {
+    syncWatchers();
+    panel?.applySettings(store.getSection('settings'));
+  }
+
+  function syncWatchers() {
+    const settings = store.getSection('settings');
+    if (settings.clipboardWatch === false) {
+      clearInterval(clipTimer);
+      clipTimer = null;
+    } else if (!clipTimer) {
+      clipTimer = startClipboardWatch(store);
     }
+
+    if (!settings.enableKeyHook) {
+      clearInterval(keyHookTimer);
+      keyHookTimer = null;
+      keyHook?.stop();
+      keyHook = null;
+    } else if (!keyHookTimer) {
+      const readKeys = () => {
+        try {
+          if (!keyHook) keyHook = typingCounter.startKeyHook(dataDir());
+          keyHook.ensureAlive?.();
+          const delta = keyHook.readDelta();
+          if (delta) activity.addTypedKeys(delta);
+        } catch (err) {
+          console.error('[typing] key hook failed', err.message);
+        }
+      };
+      readKeys();
+      keyHookTimer = setInterval(readKeys, 8000);
+      keyHookTimer.unref?.();
+    }
+  }
+
+  app.on('second-instance', () => {
+    if (panel) panel.expand();
   });
 
   app.whenReady().then(async () => {
@@ -823,41 +855,6 @@ if (!gotLock) {
     registerIpc();
     activity.start();
 
-    // 全局键数钩子：默认关闭，避免杀软误报；开启后才常驻
-    const startKeyHookIfNeeded = () => {
-      const s = store.getSection('settings') || {};
-      const want = s.enableKeyHook === true;
-      if (want && !keyHook) {
-        try {
-          keyHook = typingCounter.startKeyHook(require('./src/main/store').dataDir());
-          console.log('[typing] global key hook on');
-        } catch (err) {
-          console.error('[typing] key hook failed', err && err.message);
-        }
-      } else if (!want && keyHook) {
-        try {
-          keyHook.stop();
-        } catch (_) {}
-        keyHook = null;
-        console.log('[typing] global key hook off');
-      }
-      return want;
-    };
-
-    startKeyHookIfNeeded();
-    keyHookTimer = setInterval(() => {
-      try {
-        if (!keyHook) {
-          startKeyHookIfNeeded();
-          return;
-        }
-        if (keyHook.ensureAlive) keyHook.ensureAlive();
-        const d = keyHook.readDelta();
-        if (d) activity.addTypedKeys(d);
-      } catch (_) {}
-    }, 8000);
-    keyHookTimer.unref?.();
-
     panel = new PanelWindow(
       store,
       path.join(__dirname, 'preload.js'),
@@ -865,7 +862,7 @@ if (!gotLock) {
     );
     panel.create({ startExpanded: true });
     registerShortcuts();
-    clipTimer = startClipboardWatch(store);
+    syncWatchers();
 
     // 外部 Markdown 编辑器（灵墨）改动了导出的 .md → 回写笔记
     noteWatcher = externalEditor.watchNotes(dataDir(), (file, content) => {
@@ -899,7 +896,10 @@ if (!gotLock) {
   });
 
   app.on('before-quit', (event) => {
-    if (!paperJobs.busy()) return;
+    if (!paperJobs.busy()) {
+      if (panel) panel.isQuitting = true;
+      return;
+    }
     event.preventDefault();
     paperJobs.drain().then(() => app.quit());
   });

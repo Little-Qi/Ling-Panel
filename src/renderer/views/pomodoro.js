@@ -198,6 +198,7 @@
       timer.remainMs = Math.max(0, timer.endAt - Date.now());
       if (timer.remainMs <= 0) complete();
       else if (App.currentTab === 'pomodoro' && App.mode === 'expanded') paintProgress();
+      else if (App.currentTab === 'home' && App.mode === 'expanded') window.HomeView?.updateTimer();
     };
 
     function start() {
@@ -260,6 +261,7 @@
       }
       paintProgress();
       if (App.currentTab === 'pomodoro') await App.go('pomodoro');
+      else if (App.currentTab === 'home' && App.mode === 'expanded') await App.refreshCurrent();
     }
 
     // 拖动圆环设置专注时长（未开始时）

@@ -132,3 +132,53 @@ test('收件箱按所选 ID 一次提交，失败可重试，途中收到的条�
   assert.deepStrictEqual(new Store().getSection('clipInbox'), [arrived]);
   assert.strictEqual(new Store().getSection('notes').length, 1);
 });
+
+test('大列表可在重复保存时复用，写盘失败或工作区替换不会污染后续保存', (t) => {
+  const store = new Store();
+  store.reset();
+  const original = [{ id: 'demo', content: '保留文字和符号🌈'.repeat(5000) }];
+  store.setSection('notes', original);
+  const encoded = store.encodedLists.get('notes');
+  assert.ok(Buffer.isBuffer(encoded));
+  store.setSection('settings', { theme: 'dawn' });
+  assert.strictEqual(store.encodedLists.get('notes'), encoded);
+
+  const rename = fs.renameSync;
+  const failure = t.mock.method(fs, 'renameSync', (src, dest) => {
+    if (dest.endsWith('workspace.json')) throw Error('simulated disk failure');
+    return rename(src, dest);
+  });
+  const edited = [{ id: 'demo', content: '新笔记'.repeat(9000) }];
+  assert.throws(() => store.setSection('notes', edited), /disk failure/);
+  failure.mock.restore();
+  store.setSection('settings', { theme: 'mint' });
+  assert.deepStrictEqual(new Store().getSection('notes'), original);
+  store.setSection('notes', edited);
+  store.setSection('activity', { ...store.getSection('activity'), typedKeys: 8 });
+  store.flush();
+  assert.deepStrictEqual(new Store().getSection('notes'), edited);
+  store.replace({ ...store.load(), notes: original });
+  store.setSection('settings', { theme: 'dawn' });
+  assert.deepStrictEqual(new Store().getSection('notes'), original);
+  store.reset();
+  assert.strictEqual(store.encodedLists.size, 0);
+  assert.deepStrictEqual(new Store().getSection('notes'), []);
+});
+
+test('首页只传近期摘要，按截止及修改时间排序，专注次数按本地日期计算', () => {
+  const { homeOverview } = require('../src/shared/workspace-lists');
+  const now = new Date(2026, 11, 14, 12).getTime();
+  const data = {
+    todos: [8, 2, 9, -1, 1, 3].map((n) => ({ id: n, dueAt: now + n, note: '详情' })),
+    notes: [5, 1, 4, 2, 3, 7].map((n) => ({ id: n, updatedAt: n, content: '正文' })),
+    pomodoro: { focusMin: 35, history: [{ at: now }, { at: now - 86400000 }, { at: now - 500 }] },
+  };
+  data.todos.push({ id: 'done', status: 'done', dueAt: now - 100 }, { id: 'no-date' });
+  const home = homeOverview({ getSection: (key) => data[key] }, now);
+  assert.deepStrictEqual(home.due.map((item) => item.id), [-1, 1, 2]);
+  assert.deepStrictEqual(home.notes.map((item) => item.id), [7, 5, 4]);
+  assert.ok(!('content' in home.notes[0]) && !('note' in home.due[0]));
+  assert.strictEqual(home.openCount, 7);
+  assert.strictEqual(home.overdueCount, 1);
+  assert.deepStrictEqual(home.pomodoro, { focusMin: 35, todayDone: 2 });
+});

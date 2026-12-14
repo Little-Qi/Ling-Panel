@@ -4,6 +4,9 @@
   async function renderTodo(root) {
     const workflows = await window.ling.todo.workflows();
 
+    const draft = root.querySelector('#todoQuick')?.value || '';
+    const status = root.querySelector('#todoStatus')?.value;
+    const due = root.querySelector('#todoDue')?.value;
     root.innerHTML = '';
     root.className = 'view ime-safe';
 
@@ -11,22 +14,22 @@
     const quick = el('input', {
       class: 'input',
       placeholder: '快速记一条待办，回车添加…',
-      id: 'todoQuick',
+      id: 'todoQuick', value: draft,
     });
     const quickBar = el('div', { class: 'quick-bar' }, [
-      el('span', { class: 'muted', style: 'flex-shrink:0', text: '＋' }),
-      quick,
+      LingUtil.icon('plus'), quick,
+      el('button', { class: 'btn primary', text: '添加', onclick: addFromQuick }),
     ]);
 
     const toolbar = el('div', { class: 'toolbar', style: 'margin-bottom:8px' });
     const statusSel = el(
       'select',
-      { class: 'select', style: 'width:110px' },
+      { class: 'select', id: 'todoStatus', 'aria-label': '初始状态', style: 'width:110px' },
       workflows.map((w) => el('option', { value: w.id, text: w.name }))
     );
     const dueInput = el('input', {
       class: 'input',
-      type: 'datetime-local',
+      type: 'datetime-local', id: 'todoDue', 'aria-label': '截止时间',
       style: 'width:180px',
     });
     (function setDefaultDue() {
@@ -36,16 +39,19 @@
       dueInput.value = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
     })();
 
+    if (workflows.some((wf) => wf.id === status)) statusSel.value = status;
+    if (draft && due != null) dueInput.value = due;
     toolbar.append(
       el('span', { class: 'muted', text: '状态' }),
       statusSel,
       el('span', { class: 'muted', text: '截止' }),
       dueInput,
-      el('span', { class: 'spacer' }),
-      el('span', { class: 'muted', text: '回车即可保存' })
+      el('span', { class: 'spacer' })
     );
 
+    let saving = false;
     async function addFromQuick() {
+      if (saving) return;
       const title = quick.value.trim();
       if (!title) {
         quick.focus();
@@ -53,15 +59,22 @@
       }
       let dueAt = null;
       if (dueInput.value) dueAt = new Date(dueInput.value).getTime();
-      await window.ling.todo.create({ title, status: statusSel.value, dueAt });
-      quick.value = '';
-      await App.refreshCurrent();
-      const again = document.getElementById('todoQuick');
-      if (again) again.focus();
+      saving = true;
+      try {
+        await window.ling.todo.create({ title, status: statusSel.value, dueAt });
+        if (quick.value.trim() === title) quick.value = '';
+        pages[statusSel.value] = 0;
+        await refreshBoard();
+        if (App.currentTab === 'todo') quick.focus();
+      } catch (error) {
+        window.ling.app.notify({ title: '添加失败', message: error.message });
+      } finally {
+        saving = false;
+      }
     }
 
     quick.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') addFromQuick();
+      if (e.key === 'Enter' && !e.isComposing && !e.repeat) addFromQuick();
     });
 
     const board = el('div', { class: 'board' });
@@ -71,10 +84,14 @@
 
     const pages = Object.create(null);
     let request = 0;
+    async function refreshBoard() {
+      await Promise.all([renderBoard(), App.refreshBadge()]);
+    }
     async function renderBoard() {
       const version = ++request;
       const groups = await window.ling.todo.board(pages, showAllDone);
       if (version !== request) return;
+      const positions = Array.from(board.querySelectorAll('.list'), (list) => list.scrollTop);
       board.innerHTML = '';
       for (const wf of workflows) {
         const isDoneCol = wf.id === 'done';
@@ -96,7 +113,7 @@
             onclick: async () => {
               if (!confirm(`清空 ${total} 条已完成？`)) return;
               await window.ling.todo.clearDone();
-              await App.refreshCurrent();
+              await refreshBoard();
             },
           });
           header.appendChild(el('span', { class: 'spacer' }));
@@ -119,53 +136,34 @@
                 .join(' · ')
             : LingUtil.dueLabel(t.dueAt) + (t.note ? ` · ${t.note}` : '');
 
-          const item = el('div', { class: `item${done ? ' done' : ''}` }, [
+          async function changeStatus(status) {
+            await window.ling.todo.update(t.id, { status });
+            await refreshBoard();
+          }
+          const move = el('select', {
+            class: 'task-move', 'aria-label': '移动待办 ' + t.title, title: '移动到其他状态',
+            onchange: (e) => changeStatus(e.target.value),
+          }, workflows.map((w) => el('option', { text: w.name, value: w.id, selected: w.id === t.status })));
+          list.appendChild(el('div', { class: 'item' + (done ? ' done' : '') }, [
             el('input', {
-              type: 'checkbox',
-              style: 'margin-top:3px',
-              checked: done,
-              onchange: async (e) => {
-                const status = e.target.checked ? 'done' : t.status === 'done' ? 'today' : t.status;
-                await window.ling.todo.update(t.id, { status });
-                await App.refreshCurrent();
-              },
+              type: 'checkbox', checked: done, 'aria-label': '切换完成状态 ' + t.title,
+              onchange: (e) => changeStatus(e.target.checked ? 'done' : 'today'),
             }),
-            el('div', { class: 'col', style: 'flex:1;min-width:0;gap:4px' }, [
+            el('div', { class: 'task-copy' }, [
               el('div', { class: 'item-title', text: t.title }),
-              sub ? el('div', { class: 'item-sub', text: sub }) : null,
-              el(
-                'div',
-                { class: 'row', style: 'gap:4px;margin-top:2px;flex-wrap:wrap' },
-                workflows
-                  .filter((w) => w.id !== t.status)
-                  .map((w) =>
-                    el('button', {
-                      class: 'btn sm ghost',
-                      text: `→ ${w.name}`,
-                      onclick: async () => {
-                        await window.ling.todo.update(t.id, { status: w.id });
-                        await App.refreshCurrent();
-                      },
-                    })
-                  )
-              ),
+              el('div', { class: 'row' }, [
+                el('span', { class: 'item-sub truncate' + (overdue ? ' overdue' : ''), title: sub, text: sub }),
+                move,
+              ]),
             ]),
-            el('div', { class: 'col', style: 'gap:4px;align-items:flex-end' }, [
-              el('span', {
-                class: `chip ${overdue ? 'red' : done ? 'green' : 'blue'}`,
-                text: overdue ? '逾期' : wf.name,
-              }),
-              el('button', {
-                class: 'btn sm danger',
-                text: '删',
-                onclick: async () => {
-                  await window.ling.todo.remove(t.id);
-                  await App.refreshCurrent();
-                },
-              }),
-            ]),
-          ]);
-          list.appendChild(item);
+            el('button', {
+              class: 'task-remove', title: '删除待办', 'aria-label': '删除 ' + t.title,
+              onclick: async () => {
+                await window.ling.todo.remove(t.id);
+                await refreshBoard();
+              },
+            }, [LingUtil.icon('remove')]),
+          ]));
         }
 
         if (isDoneCol && total > DONE_PREVIEW) {
@@ -191,12 +189,20 @@
         }
         col.appendChild(list);
         board.appendChild(col);
+        list.scrollTop = positions[workflows.indexOf(wf)] || 0;
       }
     }
 
-    await renderBoard();
     root.append(quickBar, toolbar, board);
+    await renderBoard();
   }
 
-  window.TodoView = { render: renderTodo };
+  window.TodoView = {
+    render: renderTodo,
+    release(root) {
+      const board = root.querySelector('.board');
+      if (board) board.innerHTML = '';
+      board?.remove();
+    },
+  };
 })();

@@ -3,12 +3,13 @@
 
   async function renderLinks(root) {
     const pages = Object.create(null);
+    const draft = Array.from(root.querySelectorAll('input'), (field) => field.value);
     root.innerHTML = '';
     root.className = 'view ime-safe';
 
-    const urlInput = el('input', { class: 'input', style: 'flex:1;min-width:180px', placeholder: 'https://' });
-    const titleInput = el('input', { class: 'input', style: 'width:160px', placeholder: '标题（可选）' });
-    const groupInput = el('input', { class: 'input', style: 'width:100px', placeholder: '分组', value: '默认' });
+    const urlInput = el('input', { class: 'input', style: 'flex:1;min-width:180px', value: draft[0] || '', placeholder: 'https://' });
+    const titleInput = el('input', { class: 'input', style: 'width:160px', value: draft[1] || '', placeholder: '标题（可选）' });
+    const groupInput = el('input', { class: 'input', style: 'width:100px', placeholder: '分组', value: draft[2] ?? '默认' });
 
     const toolbar = el('div', { class: 'toolbar' }, [
       urlInput,
@@ -34,7 +35,7 @@
       }),
     ]);
 
-    const wrap = el('div', { class: 'col', style: 'gap:12px' });
+    const wrap = el('div', { class: 'col link-groups', style: 'gap:12px' });
     let request = 0;
     async function paintGroups() {
       const version = ++request;
@@ -100,5 +101,5 @@
     root.append(toolbar, wrap);
   }
 
-  window.LinksView = { render: renderLinks };
+  window.LinksView = { render: renderLinks, release: (root) => root.querySelector('.link-groups')?.remove() };
 })();

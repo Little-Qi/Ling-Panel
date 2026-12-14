@@ -121,22 +121,38 @@
     for (const todo of store.getSection('todos') || []) {
       if (todo.status === 'done') continue;
       openCount++;
-      if (!todo.dueAt || todo.dueAt >= now + 3600e3) continue;
-      if (todo.dueAt < now) overdueCount++;
-      const idx = due.findIndex((item) => item.dueAt > todo.dueAt);
+      if (todo.dueAt && todo.dueAt < now) overdueCount++;
+      if (due.length === 3 && (due[2].dueAt || Infinity) <= (todo.dueAt || Infinity)) continue;
+      const idx = due.findIndex((item) => (item.dueAt || Infinity) > (todo.dueAt || Infinity));
       if (idx >= 0) due.splice(idx, 0, todo);
-      else if (due.length < 5) due.push(todo);
-      if (due.length > 5) due.pop();
+      else if (due.length < 3) due.push(todo);
+      if (due.length > 3) due.pop();
     }
+    const recent = [];
+    for (const note of store.getSection('notes') || []) {
+      if (recent.length === 3 && (recent[2].updatedAt || 0) >= (note.updatedAt || 0)) continue;
+      const index = recent.findIndex((n) => (n.updatedAt || 0) < (note.updatedAt || 0));
+      if (index >= 0) recent.splice(index, 0, note);
+      else if (recent.length < 3) recent.push(note);
+      if (recent.length > 3) recent.pop();
+    }
+    const pomo = store.getSection('pomodoro') || {};
+    const today = new Date(now);
+    const midnight = today.setHours(0, 0, 0, 0);
+    const tomorrow = today.setDate(today.getDate() + 1);
     return {
-      openCount, overdueCount, due,
-      notes: (store.getSection('notes') || []).slice(0, 4).map(({ id, title, updatedAt }) => ({ id, title, updatedAt })),
+      openCount, overdueCount,
+      due: due.map(({ id, title, dueAt }) => ({ id, title, dueAt })),
+      notes: recent.map(({ id, title, updatedAt }) => ({ id, title, updatedAt })),
       links: (store.getSection('links') || []).slice(0, 3),
-      pomodoro: store.getSection('pomodoro'),
+      pomodoro: {
+        focusMin: pomo.focusMin || 25,
+        todayDone: (pomo.history || []).filter(({ at }) => at >= midnight && at < tomorrow).length,
+      },
     };
   }
 
-  function groupPages(rows, key, pages = {}, expandDone = false) {
+  function groupPages(rows, key, pages = {}, expandDone = false, pageSize = 50) {
     const groups = new Map();
     for (const row of rows) {
       const name = row[key] || (key === 'group' ? '默认' : 'today');
@@ -150,7 +166,7 @@
           ? (a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0)
           : (a, b) => (a.dueAt || 0) - (b.dueAt || 0));
       }
-      const size = done && !expandDone ? 6 : 50;
+      const size = done && !expandDone ? 6 : pageSize;
       const pageCount = Math.ceil(items.length / size);
       const page = Math.max(0, Math.min(Math.floor(Number(pages[name])) || 0, pageCount - 1));
       return { name, total: items.length, page, pageCount, items: items.slice(page * size, (page + 1) * size) };

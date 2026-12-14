@@ -12,6 +12,23 @@
     settings: () => window.SettingsView,
   };
 
+  // 仅首页、剪贴板联动和运行中的计时器需要随窗口一起启动。
+  async function loadView(tab) {
+    if (!views[tab]() && document.head) {
+      const script = document.createElement('script');
+      script.src = 'views/' + tab + '.js';
+      await new Promise((resolve, reject) => {
+        script.onload = resolve;
+        script.onerror = () => {
+          script.remove();
+          reject(new Error('无法载入页面 ' + tab));
+        };
+        document.head.appendChild(script);
+      });
+    }
+    return views[tab]();
+  }
+
   function createFallbackApi() {
     const mem = {
       settings: { theme: 'aurora', defaultTab: 'home', dock: 'top-center' },
@@ -43,8 +60,8 @@
       store: {
         get: async (k) => mem[k] || mem.settings,
         set: async (k, v) => {
-          mem[k] = v;
-          return v;
+          mem[k] = k === 'settings' ? { ...mem[k], ...v } : v;
+          return mem[k];
         },
         all: async () => mem,
         reset: async () => mem,
@@ -72,7 +89,7 @@
       },
       todo: {
         list: async () => mem.todos,
-        board: async (pages, expandDone) => WorkspaceLists.groupPages(mem.todos, 'status', pages, expandDone),
+        board: async (pages, expandDone) => WorkspaceLists.groupPages(mem.todos, 'status', pages, expandDone, 12),
         openCount: async () => mem.todos.filter((t) => t.status !== 'done').length,
         clearDone: async () => { mem.todos = mem.todos.filter((t) => t.status !== 'done'); return true; },
         create: async (p) => {
@@ -217,13 +234,18 @@
       document.body.dataset.mode = this.mode;
 
       try {
-        const settings = await window.ling.store.get('settings');
+        const [settings, nativeMode] = await Promise.all([
+          window.ling.store.get('settings'),
+          !window.ling.__fallback && window.ling.panel.state(),
+        ]);
+        this.settings = settings;
         this.applyTheme(settings && settings.theme);
         this.applyInsightsTab(!settings || settings.showInsights !== false);
         const dock = (settings && settings.dock) || 'top-center';
         this.applyOrient(dock === 'left-edge' || dock === 'right-edge');
-        const nativeMode = !window.ling.__fallback && await window.ling.panel.state();
-        const initial = this.pendingPanelState || { state: nativeMode || this.mode, tab: settings?.defaultTab };
+        const initial = this.pendingPanelState || {
+          state: nativeMode || this.mode, tab: params.get('tab') || settings?.defaultTab,
+        };
         this.ready = true;
         this.pendingPanelState = null;
         if (initial.state === 'expanded') {
@@ -245,7 +267,7 @@
       if (this._lifeTimer) clearInterval(this._lifeTimer);
       // 收起态每隔一段时间轻轻换一句，保持新鲜感
       this._lifeTimer = setInterval(() => {
-        if (this.mode === 'compact') this.updateCompactSummary();
+        if (this.mode === 'compact' && document.body.dataset.edgeHidden !== 'true') this.updateCompactSummary();
       }, 75000);
       this.bindTypingStats();
     },
@@ -376,16 +398,13 @@
       const sub = document.getElementById('capsuleSub');
       const life = globalThis.CapsuleLife;
       let open = 0;
-      let settings = {};
+      const settings = this.settings || {};
       let stats = null;
-      try {
-        settings = (await window.ling.store.get('settings')) || {};
-      } catch (_) {}
       try {
         open = openCount ?? await window.ling.todo.openCount();
       } catch (_) {}
       try {
-        stats = (await window.ling.activity.summary()) || null;
+        if (life && settings.capsuleAlive !== false) stats = await window.ling.activity.summary();
       } catch (_) {}
 
       this.applyMood(life ? life.timeBucket() : 'day');
@@ -425,7 +444,6 @@
       if (label) label.textContent = line.kind === 'celebrate' ? '妥了' : 'LING';
       if (sub) {
         sub.classList.remove('capsule-sub-enter');
-        void sub.offsetWidth;
         sub.textContent = text;
         sub.classList.add('capsule-sub-enter');
       }
@@ -460,9 +478,13 @@
     },
 
     showCompact() {
+      this._navigation = (this._navigation || 0) + 1;
       this.mode = 'compact';
+      document.body.dataset.edgeHidden = 'false';
       document.body.dataset.mode = 'compact';
       this.closeBodyOverlays();
+      document.querySelector('.shot-picker-overlay')?.remove();
+      this.releaseView(this.currentTab);
       const c = document.getElementById('compact');
       const e = document.getElementById('expanded');
       if (c) {
@@ -486,48 +508,61 @@
       }
       if (e) {
         e.hidden = false;
-        e.style.display = 'flex';
-        e.style.animation = 'none';
-        void e.offsetWidth;
-        e.style.animation = '';
+        e.style.display = 'grid';
       }
       await this.go(tab || this.currentTab || 'home');
     },
 
-    async go(tab, arg) {
-      // 串行渲染，避免收起/展开连点导致同一视图叠加两份 DOM
-      const prev = this._goLock || Promise.resolve();
-      const task = prev.catch(() => {}).then(() => this._renderView(tab, arg));
-      this._goLock = task.catch(() => {});
-      return task;
+    releaseView(tab) {
+      const root = document.getElementById('view-' + tab);
+      if (!root) return;
+      // 只释放可重建的内容。表单和未提交的输入由各自视图持有。
+      views[tab]?.()?.release?.(root);
+      if (tab === 'shots' || tab === 'insights') root.innerHTML = '';
     },
 
-    async _renderView(tab, arg) {
-      if (!views[tab]) tab = 'home';
-      this.currentTab = tab;
-
-      document.querySelectorAll('.tab').forEach((btn) => {
-        btn.classList.toggle('active', btn.dataset.tab === tab);
-      });
-      document.querySelectorAll('.view').forEach((node) => {
-        node.hidden = node.dataset.view !== tab;
-      });
-
-      const root = document.getElementById(`view-${tab}`);
-      const view = views[tab] && views[tab]();
-      if (view && root) {
+    async go(tab, arg) {
+      if (!Object.hasOwn(views, tab)) tab = 'home';
+      const version = this._navigation = (this._navigation || 0) + 1;
+      const prev = this._goLock || Promise.resolve();
+      const task = prev.catch(() => {}).then(async () => {
+        if (version !== this._navigation) return;
+        const root = document.getElementById('view-' + tab);
+        if (!root) return;
         try {
+          const view = await loadView(tab);
+          if (!view || version !== this._navigation) return;
+          const changed = this.currentTab !== tab;
+          if (changed) this.releaseView(this.currentTab);
+          this.currentTab = tab;
+          const title = document.getElementById('pageTitle');
+          const date = document.getElementById('pageDate');
+          if (date) date.hidden = tab !== 'home';
+          document.querySelectorAll('.tab').forEach((btn) => {
+            const active = btn.dataset.tab === tab;
+            btn.classList.toggle('active', active);
+            btn.setAttribute('aria-current', active ? 'page' : 'false');
+            if (active && title) title.textContent = tab === 'home' ? '工作台' : btn.title;
+          });
+          document.querySelectorAll('.view').forEach((node) => {
+            node.hidden = node !== root;
+          });
+          const content = document.getElementById('content');
+          if (content && changed) content.scrollTop = 0;
           await view.render(root, arg);
-        } catch (err) {
+          if (version !== this._navigation && this.mode === 'compact') this.releaseView(tab);
+        } catch (error) {
+          if (version !== this._navigation) return;
+          if (this.currentTab !== tab) {
+            window.ling.app.notify({ title: '页面加载失败', message: error.message });
+            return;
+          }
           root.innerHTML = '';
-          root.appendChild(
-            LingUtil.el('div', {
-              class: 'empty',
-              text: '页面加载失败：' + (err && err.message),
-            })
-          );
+          root.appendChild(LingUtil.el('div', { class: 'empty', text: '页面加载失败：' + error.message }));
         }
-      }
+      });
+      this._goLock = task;
+      return task;
     },
 
     async refreshCurrent() {
@@ -627,23 +662,26 @@
         e.stopPropagation();
         this.collapseFromUi();
       });
-      document.getElementById('btnCollapse2')?.addEventListener('click', (e) => {
-        e.stopPropagation();
-        this.collapseFromUi();
-      });
+      document.getElementById('btnCollapse')?.appendChild(LingUtil.icon('collapse'));
+      document.getElementById('btnTheme')?.appendChild(LingUtil.icon('moon'));
 
       document.getElementById('btnTheme')?.addEventListener('click', async () => {
         try {
           const order = ['aurora', 'dawn', 'mint'];
-          const settings = (await window.ling.store.get('settings')) || {};
+          const settings = this.settings || {};
           const idx = order.indexOf(settings.theme || 'aurora');
           const next = order[(idx + 1) % order.length];
-          await window.ling.store.set('settings', { ...settings, theme: next });
+          this.settings = await window.ling.store.set('settings', { theme: next });
           this.applyTheme(next);
+          if (this.currentTab === 'settings') await this.go('settings');
         } catch (_) {}
       });
 
       document.querySelectorAll('.tab').forEach((btn) => {
+        btn.title = btn.textContent;
+        btn.setAttribute('aria-label', btn.title);
+        btn.textContent = '';
+        btn.append(LingUtil.icon(btn.dataset.tab), LingUtil.el('span', { text: btn.title }));
         btn.addEventListener('click', () => this.go(btn.dataset.tab));
       });
 
@@ -870,18 +908,19 @@
         } else if (payload.state === 'compact') {
           this.showCompact();
         }
-        await this.refreshBadge();
-      });
-
-      on('panel:will-expand', (payload) => {
-        this.currentTab = (payload && payload.tab) || this.currentTab;
+        if (this.mode === 'compact') await this.refreshBadge();
       });
 
       on('settings:updated', (settings) => {
+        this.settings = settings;
         this.applyTheme(settings && settings.theme);
         this.applyInsightsTab(!settings || settings.showInsights !== false);
         const dock = (settings && settings.dock) || 'top-center';
         this.applyOrient(dock === 'left-edge' || dock === 'right-edge');
+      });
+
+      on('panel:edge', ({ hidden }) => {
+        document.body.dataset.edgeHidden = String(hidden);
       });
 
       on('panel:orient', (payload) => {

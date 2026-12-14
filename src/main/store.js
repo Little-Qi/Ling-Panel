@@ -6,6 +6,7 @@ const { app } = require('electron');
 const DEFAULTS = {
   settings: {
     theme: 'aurora',
+    hardwareAcceleration: false,
     accent: '#6C8CFF',
     dock: 'top-center',
     compactStyle: 'capsule',
@@ -82,17 +83,17 @@ const SEED = {
   todos: [
     {
       id: 'seed_todo_1',
-      title: '欢迎使用灵动面板：点击胶囊展开/收起',
+      title: '按 Alt+Space 收起或展开',
       status: 'doing',
       dueAt: Date.now() + 2 * 3600e3,
-      note: 'Alt+Space 也可切换',
+      note: '也可以点击屏幕边缘的胶囊',
       priority: 'normal',
       createdAt: Date.now(),
       updatedAt: Date.now(),
     },
     {
       id: 'seed_todo_2',
-      title: '在「笔记」里试试 Markdown 预览',
+      title: '试试 Markdown 预览',
       status: 'today',
       dueAt: (() => {
         const d = new Date();
@@ -195,6 +196,7 @@ class Store {
     this.newWorkspace = false;
     this.activityDirty = false;
     this.flushTimer = null;
+    this.encodedLists = new Map();
   }
 
   load() {
@@ -211,15 +213,48 @@ class Store {
     return this.cache;
   }
 
-  commit(next, backup = 'rolling') {
+  // 业务列表采用写时复制。只复用上次成功提交且本次未修改的列表，限制常驻缓存大小。
+  writeWorkspace(tmp, next, changed) {
+    let budget = 8 * 1024 * 1024;
+    const encoded = new Map();
+    const fd = fs.openSync(tmp, 'w');
+    try {
+      let prefix = '{';
+      for (const [key, value] of Object.entries(next)) {
+        const cached = this.encodedLists.get(key);
+        let bytes;
+        if (cached && changed && !Object.hasOwn(changed, key) && value === this.cache[key]) {
+          bytes = cached;
+        } else {
+          const json = JSON.stringify(value);
+          if (json === undefined) continue;
+          bytes = Buffer.from(json);
+        }
+        if (Array.isArray(value) && bytes.length >= 65536 && bytes.length <= budget) {
+          encoded.set(key, bytes);
+          budget -= bytes.length;
+        }
+        fs.writeFileSync(fd, prefix + JSON.stringify(key) + ':');
+        fs.writeFileSync(fd, bytes);
+        prefix = ',';
+      }
+      fs.writeFileSync(fd, prefix === '{' ? '{}' : '}');
+    } finally {
+      fs.closeSync(fd);
+    }
+    return encoded;
+  }
+
+  commit(next, backup = 'rolling', changed) {
     const file = storePath();
     const tmp = `${file}.tmp`;
     try {
-      fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
+      const encoded = this.writeWorkspace(tmp, next, changed);
       if (backup && fs.existsSync(file)) {
         snapshot(file, backup === 'rolling' ? file + '.bak' : backup);
       }
       fs.renameSync(tmp, file);
+      this.encodedLists = encoded;
     } finally {
       fs.rmSync(tmp, { force: true });
     }
@@ -237,11 +272,11 @@ class Store {
       // 跨天时要用整份新统计替换旧日期的软件和小时明细。
       next[key] = key === 'activity' ? value : deepMerge(next[key], value);
     }
-    return this.commit(next);
+    return this.commit(next, 'rolling', partial);
   }
 
   flush() {
-    if (this.activityDirty) this.commit(this.cache);
+    if (this.activityDirty) this.commit(this.cache, 'rolling', { activity: this.cache.activity });
   }
 
   importFile(source) {

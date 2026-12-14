@@ -9,10 +9,19 @@
   const { el } = LingUtil;
 
   let selectedId = null;
+  let resizeObserver;
+  // 与 .shot-card 宽度及 .shot-strip 间距保持一致。
+  const PITCH = 168 + 16;
+  const BUFFER = 3;
+
+  function release() {
+    resizeObserver?.disconnect();
+    resizeObserver = null;
+  }
 
   function fileUrl(p) {
     const s = String(p || '').replace(/\\/g, '/');
-    return 'file:///' + s.replace(/^\/+/, '');
+    return 'file:///' + encodeURI(s.replace(/^\/+/, '')).replace(/#/g, '%23').replace(/\?/g, '%3F');
   }
 
   function fmtShotTime(ts) {
@@ -148,6 +157,7 @@
     root.innerHTML = '';
     root.className = 'view ime-safe';
 
+    release();
     const [info, shots] = await Promise.all([
       window.ling.shot.info().catch(() => null),
       window.ling.shot.list().catch(() => []),
@@ -171,7 +181,8 @@
         el('div', { class: 'muted', style: 'padding:28px 10px', text: '还没有截图。点「扫描截图」把目录里的图片收进来。' })
       );
     } else {
-      for (const s of list) {
+      const cards = new Map();
+      function makeCard(s) {
         const selected = s.id === selectedId;
         const card = el(
           'div',
@@ -189,12 +200,48 @@
           },
           [
             el('div', { class: 'shot-clip' }),
-            el('img', { class: 'shot-thumb', src: fileUrl(s.path), draggable: 'false', loading: 'lazy', alt: s.name }),
+            el('img', { class: 'shot-thumb', src: fileUrl(s.path), draggable: 'false', decoding: 'async', alt: s.name }),
             el('div', { class: 'shot-meta', text: fmtShotTime(s.at) }),
           ]
         );
         if (selected) activeCard = card;
-        strip.appendChild(card);
+        return card;
+      }
+
+      // 保留重叠区的元素；两端留白使原生滚动范围与完整列表一致。
+      let previous = -1;
+      let last = -1;
+      function paintRange() {
+        const first = Math.floor((strip.scrollLeft || 0) / PITCH);
+        const visible = Math.ceil((strip.clientWidth || 1000) / PITCH) + 1;
+        const start = Math.max(0, first - BUFFER);
+        const end = Math.min(list.length, first + visible + BUFFER);
+        if (start === previous && end === last) return;
+        previous = start;
+        last = end;
+        for (const [index, card] of cards) {
+          if (index >= start && index < end) continue;
+          if (activeCard === card) activeCard = null;
+          card.remove();
+          cards.delete(index);
+        }
+        for (let i = start; i < end; i++) {
+          if (!cards.has(i)) {
+            const card = makeCard(list[i]);
+            card.style.order = i;
+            cards.set(i, card);
+            strip.appendChild(card);
+          }
+          const card = cards.get(i);
+          card.style.marginLeft = i === start ? start * PITCH + 'px' : '';
+          card.style.marginRight = i === end - 1 ? (list.length - end) * PITCH + 'px' : '';
+        }
+      }
+      paintRange();
+      strip.addEventListener('scroll', paintRange, { passive: true });
+      if (typeof ResizeObserver !== 'undefined') {
+        resizeObserver = new ResizeObserver(paintRange);
+        resizeObserver.observe(strip);
       }
     }
 
@@ -211,7 +258,6 @@
       el.addEventListener('pointerdown', (e) => {
         if (e.button !== 0 || pointer !== null) return;
         pointer = e.pointerId;
-        e.target.setPointerCapture(pointer);
         moved = false;
         sx = e.clientX;
         sl = el.scrollLeft;
@@ -220,14 +266,19 @@
       el.addEventListener('pointermove', (e) => {
         if (e.pointerId !== pointer) return;
         const dx = e.clientX - sx;
-        if (Math.abs(dx) > 3) moved = true;
+        if (!moved && Math.abs(dx) > 3) {
+          moved = true;
+          el.setPointerCapture(pointer);
+        }
         if (moved) el.scrollLeft = sl - dx;
       });
-      el.addEventListener('lostpointercapture', (e) => {
+      function stopPan(e) {
         if (e.pointerId !== pointer) return;
         pointer = null;
         el.classList.remove('is-dragging');
-      });
+      }
+      for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) el.addEventListener(event, stopPan);
+      el.addEventListener('pointerleave', (e) => { if (!moved) stopPan(e); });
       el.addEventListener(
         'wheel',
         (e) => {
@@ -300,5 +351,5 @@
     bindPan(strip);
   }
 
-  window.ShotsView = { render: renderShots };
+  window.ShotsView = { render: renderShots, release };
 })();
